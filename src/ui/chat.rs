@@ -8,12 +8,13 @@ use std::{
 
 use gpui_kit::{
     assets::IconName as Ic,
-    base::SelectableText,
+    base::{SelectableText, TextSelection, TextSelectionHandle},
     component::{
         ActiveTheme as _, Placement, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{InputEvent, Textarea, TextareaState},
+        input::{Copy as CopyText, InputEvent, Textarea, TextareaState},
+        menu::{ContextMenuExt as _, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         notification::Notification,
         spinner::Spinner,
@@ -43,6 +44,8 @@ pub struct ChatView {
     messages: Vec<Message>,
     scroller: Entity<MessageScrollerState>,
     composer: Option<Entity<TextareaState>>,
+    /// 文字消息的选区句柄（按消息 id）：右键菜单靠它判断「这条气泡有没有选区」。
+    text_handles: HashMap<String, TextSelectionHandle>,
     /// 图片显示尺寸缓存（按消息 id），避免每帧读取文件头。
     image_sizes: RefCell<HashMap<String, (f32, f32)>>,
     /// 「在远程桌面打开」正在探测端口 / 拉起客户端（v0.2 F1）。
@@ -67,6 +70,11 @@ impl ChatView {
         let messages = core(cx)
             .db(|db| db.messages(contact.id))
             .unwrap_or_default();
+        let text_handles = messages
+            .iter()
+            .filter(|m| m.kind == MsgKind::Text)
+            .map(|m| (m.id.clone(), TextSelectionHandle::new(m.body.clone(), cx)))
+            .collect();
         let scroller = cx.new(|cx| MessageScrollerState::new(messages.len(), cx));
         scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
@@ -96,6 +104,14 @@ impl ChatView {
                         _ => {}
                     },
                 ));
+                // 两处选区互斥（S4）：输入框出现选区时清除气泡选区。只有光标时不清除。
+                subscriptions.push(cx.observe_in(&composer, window, |_, composer, window, cx| {
+                    if !composer.read(cx).selected_range().is_empty()
+                        && TextSelection::has_selection(window, cx)
+                    {
+                        TextSelection::clear(window, cx);
+                    }
+                }));
                 composer
             });
         Self {
@@ -103,6 +119,7 @@ impl ChatView {
             messages,
             scroller,
             composer,
+            text_handles,
             image_sizes: RefCell::default(),
             rdp_busy: false,
             _subscriptions: subscriptions,
@@ -129,6 +146,10 @@ impl ChatView {
                     .update(cx, |s, cx| _ = s.remeasure_items(index..index + 1, cx));
             }
             None => {
+                if msg.kind == MsgKind::Text {
+                    let handle = TextSelectionHandle::new(msg.body.clone(), cx);
+                    self.text_handles.insert(msg.id.clone(), handle);
+                }
                 self.messages.push(msg);
                 self.scroller.update(cx, |s, cx| _ = s.append(1, cx));
             }
@@ -168,6 +189,37 @@ impl ChatView {
             status: Status::Pending,
             ts: now_ms(),
         }
+    }
+
+    /// Ctrl+C：有气泡选区时复制它并停止传播；没有时什么都不做，动作继续传给输入框。
+    fn copy_selection(&mut self, _: &CopyText, window: &mut Window, cx: &mut Context<Self>) {
+        let text = TextSelection::selected_text(window, cx);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.stop_propagation();
+    }
+
+    /// 在消息区按下左键：收起输入框里的选区（S4），并保证焦点在输入框（S3），
+    /// 这样之后的 Ctrl+C 才会经过会话视图。
+    fn on_list_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composer) = &self.composer else {
+            return; // 服务器会话没有输入框，也没有文字气泡
+        };
+        composer.update(cx, |state, cx| {
+            if !state.selected_range().is_empty() {
+                state.unselect(window, cx);
+            }
+            if !state.focus_handle(cx).is_focused(window) {
+                state.focus(window, cx);
+            }
+        });
     }
 
     fn composer_empty(&self, cx: &App) -> bool {
@@ -796,7 +848,7 @@ fn render_row(this: &ChatView, index: usize, view: &WeakEntity<ChatView>, cx: &A
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
         .child(header);
-    let body = render_body(this, msg, view, cx);
+    let body = render_body(this, index, msg, view, cx);
 
     let content = if msg.outgoing {
         v_flex()
@@ -836,6 +888,7 @@ fn render_row(this: &ChatView, index: usize, view: &WeakEntity<ChatView>, cx: &A
 
 fn render_body(
     this: &ChatView,
+    index: usize,
     msg: &Message,
     view: &WeakEntity<ChatView>,
     cx: &App,
@@ -844,7 +897,7 @@ fn render_body(
     let core = &state(cx).core;
     let local = msg.path.as_deref().map(|p| core.resolve(p));
     match msg.kind {
-        MsgKind::Text => render_text(msg, contact, view, cx),
+        MsgKind::Text => render_text(this, index, msg, contact, view, cx),
         MsgKind::Image
             if msg.status == Status::Ok && local.as_ref().is_some_and(|p| p.exists()) =>
         {
@@ -869,8 +922,10 @@ fn render_body(
     }
 }
 
-/// 文本气泡与发送状态（设计 03-A / 03-E）。
+/// 文本气泡与发送状态（设计 03-A / 03-E）。`index` 是消息在会话中的序号。
 fn render_text(
+    this: &ChatView,
+    index: usize,
     msg: &Message,
     contact: &Contact,
     view: &WeakEntity<ChatView>,
@@ -882,7 +937,22 @@ fn render_text(
     } else {
         (theme.secondary, theme.secondary_foreground)
     };
+    // 每条消息持有自己的选区句柄，右键菜单据此判断这条气泡有没有选区；没有句柄时退回自带选区。
+    // 文档顺序取消息序号：跨多条消息选中后，复制结果按消息先后排列（S5）。
+    // 我方气泡是 primary 底，主题选区色叠上去看不见，单独指定；对方气泡沿用主题选区色。
+    let handle = this.text_handles.get(&msg.id).cloned();
+    let text_id = SharedString::from(format!("text-{}", msg.id));
+    let text = match handle.clone() {
+        Some(handle) => SelectableText::with_handle(text_id, handle, msg.body.clone()),
+        None => SelectableText::new(text_id, msg.body.clone()),
+    }
+    .document_order(index as u64)
+    .when(msg.outgoing, |this| {
+        this.selection_color(kit::own_bubble_selection())
+    });
+    let body = msg.body.clone();
     let bubble = div()
+        .id(SharedString::from(format!("bubble-{}", msg.id)))
         .max_w(px(440.))
         .px_3()
         .py_2()
@@ -891,10 +961,29 @@ fn render_text(
         .text_size(px(14.))
         .line_height(px(22.))
         .when(msg.status == Status::Pending, |this| this.opacity(0.7))
-        .child(SelectableText::new(
-            SharedString::from(format!("text-{}", msg.id)),
-            msg.body.clone(),
-        ));
+        .child(text)
+        // 右键菜单（M1）：这条气泡有选区时复制选区，否则复制整条消息。
+        // 复制内容在菜单打开时取好：点击菜单项是一次左键按下，选区层会先把选区清掉。
+        .context_menu(move |menu, window, cx| {
+            let in_selection = handle.as_ref().is_some_and(|h| h.snapshot(cx).is_some());
+            let selected = TextSelection::selected_text(window, cx);
+            let (label, text) = if in_selection && !selected.is_empty() {
+                ("复制所选文字", selected)
+            } else {
+                ("复制", body.clone())
+            };
+            menu.min_w(px(160.)).item(
+                PopupMenuItem::element(move |_, _| {
+                    h_flex()
+                        .gap_2()
+                        .child(kit::icon(Ic::Copy, 16.))
+                        .child(label)
+                })
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }),
+            )
+        });
     if !msg.outgoing || msg.status == Status::Ok {
         return bubble.into_any_element();
     }
@@ -1211,6 +1300,8 @@ impl Render for ChatView {
             .size_full()
             .relative()
             .bg(theme.background)
+            // 捕获阶段先于输入框收到「复制」：有气泡选区时由会话视图复制（S2）。
+            .capture_action(cx.listener(Self::copy_selection))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_paths(paths.paths().to_vec(), window, cx);
             }))
@@ -1243,7 +1334,13 @@ impl Render for ChatView {
                         )),
                 )
             })
-            .child(div().flex_1().min_h_0().child(scroller))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_list_mouse_down))
+                    .child(scroller),
+            )
             .child(self.render_footer(cx))
             .when(dragging, |this| this.child(self.render_drop_overlay(cx)))
     }

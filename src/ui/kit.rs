@@ -109,6 +109,12 @@ pub fn badge(count: u32, cx: &App) -> Div {
         .child(count.to_string())
 }
 
+/// 我方气泡（primary 底）上的选区色。主题的 selection.background 是半透明的品牌红，
+/// 叠在品牌红气泡上看不见，所以单独指定。
+pub fn own_bubble_selection() -> Hsla {
+    black().opacity(0.30)
+}
+
 /// 文件类型图标映射（规格：file-text · file-archive · file-image · file-code · presentation · file）。
 pub fn file_icon(name: &str) -> Ic {
     let lower = name.to_ascii_lowercase();
